@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Domain has ZERO package or project references. Keep it that way. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="NotificationPlatform.Domain.UnitTests" />
+  </ItemGroup>
+</Project>

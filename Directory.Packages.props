@@ -1,0 +1,12 @@
+<Project>
+  <!-- Central Package Management: every package version is declared exactly once, here. -->
+  <ItemGroup Label="Hosting">
+    <PackageVersion Include="Microsoft.Extensions.Hosting" Version="10.0.16" />
+  </ItemGroup>
+
+  <ItemGroup Label="Testing">
+    <!-- xunit.v3 runs on Microsoft.Testing.Platform (opted in via global.json); no VSTest packages needed. -->
+    <PackageVersion Include="xunit.v3" Version="4.0.4" />
+    <PackageVersion Include="Shouldly" Version="4.3.0" />
+  </ItemGroup>
+</Project>

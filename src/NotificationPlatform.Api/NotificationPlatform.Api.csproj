@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <ItemGroup>
+    <ProjectReference Include="..\NotificationPlatform.Application\NotificationPlatform.Application.csproj" />
+    <ProjectReference Include="..\NotificationPlatform.Infrastructure\NotificationPlatform.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>

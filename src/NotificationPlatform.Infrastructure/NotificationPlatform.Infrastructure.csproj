@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\NotificationPlatform.Application\NotificationPlatform.Application.csproj" />
+  </ItemGroup>
+</Project>

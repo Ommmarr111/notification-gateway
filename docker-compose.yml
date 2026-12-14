@@ -1,0 +1,79 @@
+name: notification-platform
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: notifications
+      POSTGRES_USER: notifications
+      POSTGRES_PASSWORD: notifications
+    ports: ["5432:5432"]
+    volumes:
+      # PG 18+ images changed PGDATA: mount the parent dir, NOT /var/lib/postgresql/data
+      - postgres-data:/var/lib/postgresql
+    command:
+      - postgres
+      - -c
+      - log_lock_waits=on                            # watch SKIP LOCKED vs. blocking behaviour
+      - -c
+      - deadlock_timeout=1s
+      - -c
+      - idle_in_transaction_session_timeout=30s      # server-side backstop for leaked/hung transactions
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notifications -d notifications"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    # RabbitMQ stores data under its node name (rabbit@<hostname>).
+    # Without a fixed hostname, every container recreate "loses" all queues.
+    hostname: np-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: notifications
+      RABBITMQ_DEFAULT_PASS: notifications
+      RABBITMQ_DEFAULT_VHOST: notifications
+    ports:
+      - "5672:5672"     # AMQP
+      - "15672:15672"   # Management UI
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  redis:                       # Phase 2 (rate limiting); not used by Phase 1 code
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["6379:6379"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit:v1.27
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+      MP_MAX_MESSAGES: 5000
+    ports:
+      - "1025:1025"     # SMTP
+      - "8025:8025"     # Web UI + REST API (/api/v1/messages) for integration-test assertions
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
+  redis-data:
