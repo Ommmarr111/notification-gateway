@@ -7,6 +7,8 @@
     <Project Path="src/NotificationPlatform.Worker/NotificationPlatform.Worker.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/NotificationPlatform.Application.UnitTests/NotificationPlatform.Application.UnitTests.csproj" />
     <Project Path="tests/NotificationPlatform.Domain.UnitTests/NotificationPlatform.Domain.UnitTests.csproj" />
+    <Project Path="tests/NotificationPlatform.IntegrationTests/NotificationPlatform.IntegrationTests.csproj" />
   </Folder>
 </Solution>

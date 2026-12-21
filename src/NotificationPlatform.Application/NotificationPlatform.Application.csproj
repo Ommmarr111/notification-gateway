@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <!-- Application = use cases. Depends on the Domain only: no EF, no RabbitMQ, no ASP.NET. -->
   <ItemGroup>
     <ProjectReference Include="..\NotificationPlatform.Domain\NotificationPlatform.Domain.csproj" />
   </ItemGroup>

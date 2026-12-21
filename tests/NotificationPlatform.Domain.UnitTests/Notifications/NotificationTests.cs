@@ -234,4 +234,16 @@ public sealed class NotificationTests
 
         asCollection.ShouldNotBeNull().IsReadOnly.ShouldBeTrue();
     }
+
+    [Fact]
+    public void LastError_is_truncated_to_the_column_width()
+    {
+        var notification = NewNotification();
+        var verbose = Domain.Notifications.ValueObjects.DeliveryError.Create("451", new string('x', 2000));
+
+        notification.RecordPermanentFailure(Execution(), verbose);
+
+        notification.LastError.ShouldNotBeNull().Length.ShouldBe(Notification.MaxLastErrorLength);
+        notification.LastError.ShouldStartWith("451: ");
+    }
 }

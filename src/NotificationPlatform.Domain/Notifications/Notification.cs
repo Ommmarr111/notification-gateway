@@ -15,6 +15,9 @@ namespace NotificationPlatform.Domain.Notifications;
 /// </summary>
 public sealed class Notification : AggregateRoot<Guid>
 {
+    /// <summary>Width of the last_error column. "code: message" can exceed it, so it is truncated.</summary>
+    public const int MaxLastErrorLength = 2000;
+
     private readonly List<DeliveryAttempt> _attempts = [];
 
     private Notification(
@@ -136,7 +139,7 @@ public sealed class Notification : AggregateRoot<Guid>
         ArgumentOutOfRangeException.ThrowIfLessThan(maxAttempts, 1);
 
         AppendAttempt(execution, DeliveryOutcome.TransientFailure, error);
-        LastError = error.ToString();
+        LastError = Summarize(error);
 
         if (AttemptCount >= maxAttempts)
         {
@@ -157,7 +160,7 @@ public sealed class Notification : AggregateRoot<Guid>
 
         Status = NotificationStatus.Failed;
         FailedAt = execution.CompletedAt;
-        LastError = error.ToString();
+        LastError = Summarize(error);
     }
 
     private void AppendAttempt(AttemptExecution execution, DeliveryOutcome outcome, DeliveryError? error)
@@ -177,5 +180,11 @@ public sealed class Notification : AggregateRoot<Guid>
         _attempts.Add(attempt);
         AttemptCount = attempt.AttemptNumber;
         UpdatedAt = execution.CompletedAt;
+    }
+
+    private static string Summarize(DeliveryError error)
+    {
+        var text = error.ToString();
+        return text.Length > MaxLastErrorLength ? text[..MaxLastErrorLength] : text;
     }
 }
