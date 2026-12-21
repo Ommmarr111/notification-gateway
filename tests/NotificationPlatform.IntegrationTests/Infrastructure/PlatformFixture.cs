@@ -15,6 +15,7 @@ using NotificationPlatform.Infrastructure.Persistence;
 using RabbitMQ.Client;
 using Testcontainers.PostgreSql;
 using Testcontainers.RabbitMq;
+using Testcontainers.Redis;
 
 [assembly: AssemblyFixture(typeof(NotificationPlatform.IntegrationTests.Infrastructure.PlatformFixture))]
 
@@ -29,9 +30,15 @@ namespace NotificationPlatform.IntegrationTests.Infrastructure;
 public sealed class PlatformFixture : IAsyncLifetime
 {
     public const int MaxAttempts = 3;
+    public const string AdminKey = "test-admin-key";
+
+    // Tenants with tight limits (fresh Redis per run, so fixed names are safe).
+    public const string BurstLimitedTenant = "rl-burst";
+    public const string QuotaLimitedTenant = "rl-quota";
 
     private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:18-alpine").Build();
     private readonly RabbitMqContainer _rabbit = new RabbitMqBuilder("rabbitmq:4.1-management-alpine").Build();
+    private readonly RedisContainer _redis = new RedisBuilder("redis:8-alpine").Build();
     private WebApplicationFactory<Program>? _factory;
     private IConnection? _testConnection;
 
@@ -43,9 +50,15 @@ public sealed class PlatformFixture : IAsyncLifetime
 
     public string PostgresConnectionString => _postgres.GetConnectionString();
 
+    public string RedisConnectionString => _redis.GetConnectionString();
+
+    public string RabbitMqConnectionString => _rabbit.GetConnectionString();
+
+    public IServiceProvider Services => _factory!.Services;
+
     public async ValueTask InitializeAsync()
     {
-        await Task.WhenAll(_postgres.StartAsync(), _rabbit.StartAsync());
+        await Task.WhenAll(_postgres.StartAsync(), _rabbit.StartAsync(), _redis.StartAsync());
 
         _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
@@ -59,6 +72,14 @@ public sealed class PlatformFixture : IAsyncLifetime
             builder.UseSetting("Messaging:EmailConsumer:ErrorRequeueDelay", "00:00:00.100");
             builder.UseSetting("Outbox:PollingInterval", "00:00:00.100");
             builder.UseSetting("Logging:LogLevel:Default", "Warning");
+            builder.UseSetting("ConnectionStrings:Redis", _redis.GetConnectionString());
+            builder.UseSetting("Admin:ApiKey", AdminKey);
+            builder.UseSetting($"RateLimiting:Tenants:{BurstLimitedTenant}:Email:TokensPerSecond", "0.01");
+            builder.UseSetting($"RateLimiting:Tenants:{BurstLimitedTenant}:Email:BurstSize", "2");
+            builder.UseSetting($"RateLimiting:Tenants:{BurstLimitedTenant}:Email:DailyQuota", "0");
+            builder.UseSetting($"RateLimiting:Tenants:{QuotaLimitedTenant}:Email:TokensPerSecond", "100");
+            builder.UseSetting($"RateLimiting:Tenants:{QuotaLimitedTenant}:Email:BurstSize", "100");
+            builder.UseSetting($"RateLimiting:Tenants:{QuotaLimitedTenant}:Email:DailyQuota", "2");
 
             builder.ConfigureTestServices(services =>
             {
@@ -94,7 +115,7 @@ public sealed class PlatformFixture : IAsyncLifetime
             await _factory.DisposeAsync();
         }
 
-        await Task.WhenAll(_postgres.DisposeAsync().AsTask(), _rabbit.DisposeAsync().AsTask());
+        await Task.WhenAll(_postgres.DisposeAsync().AsTask(), _rabbit.DisposeAsync().AsTask(), _redis.DisposeAsync().AsTask());
     }
 
     // ── HTTP helpers ───────────────────────────────────────────────────────

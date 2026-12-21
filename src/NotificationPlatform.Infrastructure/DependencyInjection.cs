@@ -6,28 +6,39 @@ using Microsoft.Extensions.Options;
 using NotificationPlatform.Application.Abstractions;
 using NotificationPlatform.Application.Notifications.Deliver;
 using NotificationPlatform.Application.Notifications.Get;
+using NotificationPlatform.Application.Notifications.Replay;
 using NotificationPlatform.Application.Notifications.Submit;
+using NotificationPlatform.Infrastructure.Admin;
 using NotificationPlatform.Infrastructure.Email;
 using NotificationPlatform.Infrastructure.Messaging;
 using NotificationPlatform.Infrastructure.Outbox;
 using NotificationPlatform.Infrastructure.Persistence;
+using NotificationPlatform.Infrastructure.RateLimiting;
+using Polly;
+using StackExchange.Redis;
 
 namespace NotificationPlatform.Infrastructure;
 
+/// <summary>
+/// Registration is grouped by ROLE so each host registers exactly what it can construct:
+/// <list type="bullet">
+///   <item>API: <see cref="AddInfrastructure"/> + <see cref="AddNotificationIntake"/> + <see cref="AddQueueAdministration"/></item>
+///   <item>Worker: <see cref="AddInfrastructure"/> + <see cref="AddNotificationWorker"/></item>
+/// </list>
+/// Configuration is read lazily (at resolve time) so test hosts can override it.
+/// </summary>
 public static class DependencyInjection
 {
-    public const string ConnectionStringName = "Postgres";
+    public const string PostgresConnectionStringName = "Postgres";
+    public const string RedisConnectionStringName = "Redis";
 
-    /// <summary>Persistence + the API-side handlers. Needed by every host.</summary>
-    /// <remarks>Configuration is read lazily (at resolve time) so test hosts can override it.</remarks>
+    /// <summary>Persistence (DbContext, repository, outbox, inbox, unit of work). Needed by every host.</summary>
     public static IServiceCollection AddInfrastructure(this IServiceCollection services)
     {
         services.TryAddSingleton(TimeProvider.System);
 
         services.AddDbContext<NotificationDbContext>((sp, options) =>
-            options.UseNpgsql(
-                sp.GetRequiredService<IConfiguration>().GetConnectionString(ConnectionStringName)
-                    ?? throw new InvalidOperationException($"Connection string '{ConnectionStringName}' is missing.")));
+            options.UseNpgsql(RequiredConnectionString(sp, PostgresConnectionStringName)));
 
         services.AddScoped<INotificationRepository, NotificationRepository>();
         services.AddScoped<IOutbox, EfOutbox>();
@@ -38,10 +49,55 @@ public static class DependencyInjection
             .BindConfiguration(DeliveryOptions.SectionName)
             .Validate(o => o.MaxAttempts is >= 1 and <= 50, "Delivery:MaxAttempts must be 1-50.")
             .ValidateOnStart();
-        services.AddSingleton(sp => sp.GetRequiredService<IOptions<DeliveryOptions>>().Value);
+        services.TryAddSingleton(sp => sp.GetRequiredService<IOptions<DeliveryOptions>>().Value);
 
+        return services;
+    }
+
+    /// <summary>API role: submit / query use cases and the Redis-backed per-tenant rate limiter.</summary>
+    public static IServiceCollection AddNotificationIntake(this IServiceCollection services)
+    {
         services.AddScoped<SubmitNotificationHandler>();
         services.AddScoped<GetNotificationHandler>();
+
+        services.AddOptions<RateLimitOptions>().BindConfiguration(RateLimitOptions.SectionName);
+        services.TryAddSingleton<IConnectionMultiplexer>(sp =>
+        {
+            var configuration = ConfigurationOptions.Parse(RequiredConnectionString(sp, RedisConnectionStringName));
+            configuration.AbortOnConnectFail = false; // start (and fail open) even if Redis is down
+            return ConnectionMultiplexer.Connect(configuration);
+        });
+        services.TryAddSingleton<IRateLimiter, RedisRateLimiter>();
+
+        return services;
+    }
+
+    /// <summary>API role: queue monitoring and dead-letter replay.</summary>
+    public static IServiceCollection AddQueueAdministration(this IServiceCollection services)
+    {
+        services.AddRabbitMq();
+        services.AddScoped<PrepareReplayHandler>();
+        services.TryAddSingleton<QueueAdministration>();
+        return services;
+    }
+
+    /// <summary>
+    /// Worker role: SMTP sender plus the background services, each behind a flag
+    /// (<c>Workers:OutboxDispatcher:Enabled</c>, <c>Workers:EmailConsumer:Enabled</c>) so they can
+    /// be scaled as separate deployments.
+    /// </summary>
+    public static IServiceCollection AddNotificationWorker(this IServiceCollection services, IConfiguration configuration)
+    {
+        if (configuration.GetValue("Workers:OutboxDispatcher:Enabled", defaultValue: true))
+        {
+            services.AddOutboxDispatcher();
+        }
+
+        if (configuration.GetValue("Workers:EmailConsumer:Enabled", defaultValue: true))
+        {
+            services.AddSmtpEmailSender();
+            services.AddEmailNotificationConsumer();
+        }
 
         return services;
     }
@@ -54,24 +110,37 @@ public static class DependencyInjection
         return services;
     }
 
+    /// <remarks>Needs an <see cref="IEmailSender"/> (see <see cref="AddSmtpEmailSender"/>).</remarks>
     public static IServiceCollection AddEmailNotificationConsumer(this IServiceCollection services)
     {
         services.AddRabbitMq();
         services.AddOptions<EmailConsumerOptions>().BindConfiguration(EmailConsumerOptions.SectionName).ValidateDataAnnotations().ValidateOnStart();
         services.AddOptions<RetryOptions>().BindConfiguration(RetryOptions.SectionName).ValidateDataAnnotations().ValidateOnStart();
-        services.AddScoped<DeliverEmailHandler>(); // needs an IEmailSender, which only the consumer role registers
+        services.AddScoped<DeliverEmailHandler>();
         services.AddHostedService<EmailNotificationConsumer>();
         return services;
     }
 
+    /// <summary>MailKit SMTP sender wrapped in a Polly circuit breaker + timeout.</summary>
     public static IServiceCollection AddSmtpEmailSender(this IServiceCollection services)
     {
         services.AddOptions<SmtpOptions>().BindConfiguration(SmtpOptions.SectionName).ValidateDataAnnotations().ValidateOnStart();
-        services.TryAddSingleton<IEmailSender, SmtpEmailSender>();
+        services.AddOptions<SmtpResilienceOptions>().BindConfiguration(SmtpResilienceOptions.SectionName).ValidateDataAnnotations().ValidateOnStart();
+
+        services.AddResiliencePipeline<string, EmailSendResult>(ResilientEmailSender.PipelineName, (builder, context) =>
+            ResilientEmailSender.Configure(
+                builder, context.ServiceProvider.GetRequiredService<IOptions<SmtpResilienceOptions>>().Value));
+
+        services.TryAddSingleton<SmtpEmailSender>();
+        services.TryAddSingleton<IEmailSender>(sp => new ResilientEmailSender(
+            sp.GetRequiredService<SmtpEmailSender>(),
+            sp.GetRequiredService<Polly.Registry.ResiliencePipelineProvider<string>>()
+                .GetPipeline<EmailSendResult>(ResilientEmailSender.PipelineName),
+            sp.GetRequiredService<IOptions<SmtpResilienceOptions>>().Value));
         return services;
     }
 
-    /// <summary>Applies pending EF Core migrations (dev / tests; production runs them as a deploy step).</summary>
+    /// <summary>Applies pending EF Core migrations (dev / demo; production runs them as a deploy step).</summary>
     public static async Task MigrateNotificationDatabaseAsync(this IServiceProvider services, CancellationToken ct = default)
     {
         await using var scope = services.CreateAsyncScope();
@@ -83,4 +152,8 @@ public static class DependencyInjection
         services.AddOptions<RabbitMqOptions>().BindConfiguration(RabbitMqOptions.SectionName).ValidateDataAnnotations().ValidateOnStart();
         services.TryAddSingleton<RabbitMqConnection>();
     }
+
+    private static string RequiredConnectionString(IServiceProvider sp, string name) =>
+        sp.GetRequiredService<IConfiguration>().GetConnectionString(name)
+            ?? throw new InvalidOperationException($"Connection string '{name}' is missing.");
 }

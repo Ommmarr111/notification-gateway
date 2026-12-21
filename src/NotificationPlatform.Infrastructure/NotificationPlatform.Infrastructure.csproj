@@ -8,6 +8,12 @@
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" PrivateAssets="all" />
     <PackageReference Include="RabbitMQ.Client" />
     <PackageReference Include="MailKit" />
+    <PackageReference Include="StackExchange.Redis" />
+    <PackageReference Include="Polly.Extensions" />
+    <PackageReference Include="OpenTelemetry.Extensions.Hosting" />
+    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" />
+    <PackageReference Include="Npgsql.OpenTelemetry" />
   </ItemGroup>
 
   <ItemGroup>
@@ -16,5 +22,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="NotificationPlatform.IntegrationTests" />
+    <InternalsVisibleTo Include="NotificationPlatform.Infrastructure.UnitTests" />
   </ItemGroup>
 </Project>

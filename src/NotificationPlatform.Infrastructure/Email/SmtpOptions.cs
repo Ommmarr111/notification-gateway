@@ -29,5 +29,5 @@ public sealed class SmtpOptions
     [Required]
     public string MessageIdDomain { get; set; } = "notification-platform.local";
 
-    public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(10);
 }

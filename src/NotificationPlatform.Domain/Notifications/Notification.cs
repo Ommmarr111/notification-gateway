@@ -163,6 +163,34 @@ public sealed class Notification : AggregateRoot<Guid>
         LastError = Summarize(error);
     }
 
+    /// <summary>
+    /// True when an operator may give this notification another chance: it failed because the
+    /// retry budget ran out on TRANSIENT errors (e.g. the provider was down). A permanent failure
+    /// (bad mailbox) would just fail again, so it is not reopenable.
+    /// </summary>
+    public bool CanReopen =>
+        Status == NotificationStatus.Failed
+        && _attempts.MaxBy(a => a.AttemptNumber)?.Outcome == DeliveryOutcome.TransientFailure;
+
+    /// <summary>
+    /// Operator action (DLQ replay): Failed → Retrying, keeping the full attempt history.
+    /// The retry budget is NOT reset, so each replay grants exactly one more attempt; if that
+    /// fails transiently the notification fails again and goes back to the dead-letter queue.
+    /// </summary>
+    public void Reopen(DateTimeOffset now)
+    {
+        if (!CanReopen)
+        {
+            throw new DomainException(
+                NotificationErrors.NotReopenable,
+                $"Notification {Id} is {Status} and cannot be reopened; only transient-exhausted failures can.");
+        }
+
+        Status = NotificationStatus.Retrying;
+        FailedAt = null;
+        UpdatedAt = now.ToUniversalTime();
+    }
+
     private void AppendAttempt(AttemptExecution execution, DeliveryOutcome outcome, DeliveryError? error)
     {
         ArgumentNullException.ThrowIfNull(execution);

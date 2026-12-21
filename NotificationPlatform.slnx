@@ -9,6 +9,10 @@
   <Folder Name="/tests/">
     <Project Path="tests/NotificationPlatform.Application.UnitTests/NotificationPlatform.Application.UnitTests.csproj" />
     <Project Path="tests/NotificationPlatform.Domain.UnitTests/NotificationPlatform.Domain.UnitTests.csproj" />
+    <Project Path="tests/NotificationPlatform.Infrastructure.UnitTests/NotificationPlatform.Infrastructure.UnitTests.csproj" />
     <Project Path="tests/NotificationPlatform.IntegrationTests/NotificationPlatform.IntegrationTests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/NotificationPlatform.LoadTest/NotificationPlatform.LoadTest.csproj" />
   </Folder>
 </Solution>

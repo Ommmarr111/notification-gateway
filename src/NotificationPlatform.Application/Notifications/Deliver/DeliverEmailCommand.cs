@@ -18,6 +18,12 @@ public enum DeliverEmailOutcome
     /// <summary>Permanent failure or retry budget exhausted. → dead-letter.</summary>
     Failed,
 
+    /// <summary>
+    /// Nothing was attempted (provider circuit open). No attempt recorded, budget untouched.
+    /// → re-publish to the deferral queue for <see cref="DeliverEmailResult.RetryAfter"/>, then ACK.
+    /// </summary>
+    Deferred,
+
     /// <summary>Already processed (inbox hit, terminal notification, or lost a concurrent race). → ACK.</summary>
     Duplicate,
 
@@ -26,4 +32,8 @@ public enum DeliverEmailOutcome
 }
 
 /// <param name="AttemptNumber">The attempt just recorded (0 when no attempt was made).</param>
-public sealed record DeliverEmailResult(DeliverEmailOutcome Outcome, int AttemptNumber = 0, string? Error = null);
+public sealed record DeliverEmailResult(
+    DeliverEmailOutcome Outcome,
+    int AttemptNumber = 0,
+    string? Error = null,
+    TimeSpan RetryAfter = default);

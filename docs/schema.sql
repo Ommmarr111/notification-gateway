@@ -65,7 +65,7 @@ CREATE TABLE outbox_messages (
     exchange          varchar(255)  NOT NULL,
     routing_key       varchar(255)  NOT NULL,
     payload           jsonb         NOT NULL,
-    headers           jsonb         NULL,              -- Phase 2: W3C traceparent
+    headers           jsonb         NULL,              -- W3C trace context (traceparent/tracestate) of the writing request
     occurred_at       timestamptz   NOT NULL,
     available_at      timestamptz   NOT NULL,
     processed_at      timestamptz   NULL,

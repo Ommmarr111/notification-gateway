@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Sockets;
 using MailKit;
 using MailKit.Net.Smtp;
@@ -7,6 +8,7 @@ using Microsoft.Extensions.Options;
 using MimeKit;
 using MimeKit.Text;
 using NotificationPlatform.Application.Abstractions;
+using NotificationPlatform.Infrastructure.Observability;
 
 namespace NotificationPlatform.Infrastructure.Email;
 
@@ -28,6 +30,11 @@ internal sealed class SmtpEmailSender(IOptions<SmtpOptions> options, ILogger<Smt
     {
         ArgumentNullException.ThrowIfNull(message);
         var o = options.Value;
+
+        using var activity = PlatformTelemetry.ActivitySource.StartActivity("smtp send", ActivityKind.Client);
+        activity?.SetTag("server.address", o.Host);
+        activity?.SetTag("server.port", o.Port);
+        activity?.SetTag("notification.id", message.NotificationId);
 
         using var mime = new MimeMessage();
         mime.From.Add(new MailboxAddress(o.FromName, o.FromAddress));
@@ -56,6 +63,8 @@ internal sealed class SmtpEmailSender(IOptions<SmtpOptions> options, ILogger<Smt
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             var result = SmtpErrorClassifier.Classify(ex);
+            activity?.SetStatus(ActivityStatusCode.Error, result.ErrorCode);
+            activity?.SetTag("email.error.code", result.ErrorCode);
             logger.LogWarning(ex, "SMTP send failed: {Status} {Code}", result.Status, result.ErrorCode);
             return result;
         }

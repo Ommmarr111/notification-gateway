@@ -1,9 +1,10 @@
+using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using NotificationPlatform.Application.Contracts;
 using NotificationPlatform.Application.Notifications.Deliver;
+using NotificationPlatform.Infrastructure.Observability;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 
@@ -17,6 +18,7 @@ namespace NotificationPlatform.Infrastructure.Messaging;
 /// <list type="table">
 ///   <item><term>Delivered / Duplicate</term><description>ACK</description></item>
 ///   <item><term>RetryScheduled</term><description>publish a copy to the retry tier (confirmed), then ACK</description></item>
+///   <item><term>Deferred</term><description>publish a copy to the deferral queue (circuit open), then ACK</description></item>
 ///   <item><term>Failed / NotFound / malformed</term><description>NACK requeue:false → DLX → DLQ</description></item>
 ///   <item><term>Unexpected exception</term><description>NACK requeue:true after a delay; x-delivery-limit dead-letters poison messages</description></item>
 /// </list>
@@ -150,16 +152,27 @@ internal sealed class EmailNotificationConsumer(
     {
         // The body buffer is only valid during this callback.
         var body = delivery.Body.ToArray();
+        var properties = delivery.BasicProperties;
 
-        if (!TryParse(delivery.BasicProperties, body, out var messageId, out var message))
+        // Continue the trace that started at POST /api/notifications (parent = the outbox publish span).
+        using var activity = PlatformTelemetry.ActivitySource.StartActivity(
+            $"{RabbitMqTopology.EmailQueue} process", ActivityKind.Consumer, TraceContext.Extract(properties.Headers));
+        activity?.SetTag("messaging.system", "rabbitmq");
+        activity?.SetTag("messaging.operation.type", "process");
+        activity?.SetTag("messaging.destination.name", RabbitMqTopology.EmailQueue);
+        activity?.SetTag("messaging.message.id", properties.MessageId);
+        activity?.SetTag("messaging.rabbitmq.redelivered", delivery.Redelivered);
+
+        if (!EmailRequestedEnvelope.TryParse(properties, body, out var messageId, out var message))
         {
             logger.LogError(
-                "Malformed message {MessageId} (type {Type}); dead-lettering",
-                delivery.BasicProperties.MessageId, delivery.BasicProperties.Type);
+                "Malformed message {MessageId} (type {Type}); dead-lettering", properties.MessageId, properties.Type);
+            Record(activity, "malformed");
             await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false, CancellationToken.None);
             return;
         }
 
+        activity?.SetTag("notification.id", message.NotificationId);
         using var _ = logger.BeginScope(new Dictionary<string, object>
         {
             ["MessageId"] = messageId,
@@ -171,6 +184,7 @@ internal sealed class EmailNotificationConsumer(
             await using var scope = scopeFactory.CreateAsyncScope();
             var handler = scope.ServiceProvider.GetRequiredService<DeliverEmailHandler>();
             var result = await handler.HandleAsync(new DeliverEmailCommand(messageId, message.NotificationId), ct);
+            activity?.SetTag("notification.attempt", result.AttemptNumber);
 
             switch (result.Outcome)
             {
@@ -181,10 +195,23 @@ internal sealed class EmailNotificationConsumer(
                     break;
 
                 case DeliverEmailOutcome.RetryScheduled:
-                    var delay = await PublishRetryAsync(retryChannel, delivery.BasicProperties, body, result.AttemptNumber, ct);
+                    var tier = Math.Min(result.AttemptNumber, rabbit.RetryTiers);
+                    var delay = RetryBackoff.Compute(tier, _retry, Random.Shared);
+                    await RepublishDelayedAsync(
+                        retryChannel, RabbitMqTopology.EmailRetryQueue(tier), properties, body, delay, result.AttemptNumber, ct);
                     logger.LogWarning(
                         "Attempt {Attempt} failed transiently ({Error}); retrying in {Delay}",
                         result.AttemptNumber, result.Error, delay);
+                    await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, CancellationToken.None);
+                    break;
+
+                case DeliverEmailOutcome.Deferred:
+                    // Provider circuit open: park the message, no attempt consumed. Small jitter so a
+                    // backlog doesn't hit the provider in one wave when the circuit half-opens.
+                    var deferral = result.RetryAfter * (1 + (Random.Shared.NextDouble() * _retry.JitterFactor));
+                    await RepublishDelayedAsync(
+                        retryChannel, RabbitMqTopology.EmailDeferredQueue, properties, body, deferral, result.AttemptNumber, ct);
+                    logger.LogWarning("Delivery deferred for {Delay}: {Reason}", deferral, result.Error);
                     await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, CancellationToken.None);
                     break;
 
@@ -193,20 +220,26 @@ internal sealed class EmailNotificationConsumer(
                     logger.LogError(
                         "Email {Outcome} after attempt {Attempt} ({Error}); dead-lettering",
                         result.Outcome, result.AttemptNumber, result.Error);
+                    activity?.SetStatus(ActivityStatusCode.Error, result.Error);
                     await channel.BasicNackAsync(delivery.DeliveryTag, multiple: false, requeue: false, CancellationToken.None);
                     break;
 
                 default:
                     throw new InvalidOperationException($"Unhandled outcome {result.Outcome}.");
             }
+
+            Record(activity, OutcomeTag(result.Outcome));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // Abandoned during shutdown: leave unacked, the broker redelivers it.
+            Record(activity, "abandoned");
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Unexpected error processing message; requeueing");
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            Record(activity, "error");
             try
             {
                 await Task.Delay(_options.ErrorRequeueDelay, timeProvider, ct);
@@ -219,62 +252,56 @@ internal sealed class EmailNotificationConsumer(
         }
     }
 
-    private async Task<TimeSpan> PublishRetryAsync(
-        IChannel retryChannel, IReadOnlyBasicProperties original, byte[] body, int attemptNumber, CancellationToken ct)
+    private static void Record(Activity? activity, string outcome)
     {
-        var tier = Math.Min(attemptNumber, rabbit.RetryTiers);
-        var delay = RetryBackoff.Compute(tier, _retry, Random.Shared);
+        activity?.SetTag("notification.delivery.outcome", outcome);
+        PlatformTelemetry.Deliveries.Add(1, new KeyValuePair<string, object?>("outcome", outcome));
+    }
+
+    private static string OutcomeTag(DeliverEmailOutcome outcome) => outcome switch
+    {
+        DeliverEmailOutcome.Delivered => "delivered",
+        DeliverEmailOutcome.RetryScheduled => "retry_scheduled",
+        DeliverEmailOutcome.Deferred => "deferred",
+        DeliverEmailOutcome.Failed => "failed",
+        DeliverEmailOutcome.Duplicate => "duplicate",
+        DeliverEmailOutcome.NotFound => "not_found",
+        _ => "unknown",
+    };
+
+    /// <summary>
+    /// Publishes a copy (SAME message-id, so the inbox treats it as the same message) to a delay
+    /// queue whose TTL expiry dead-letters it back to the work queue. Confirmed before the original is ACKed.
+    /// </summary>
+    private static async Task RepublishDelayedAsync(
+        IChannel retryChannel,
+        string queue,
+        IReadOnlyBasicProperties original,
+        byte[] body,
+        TimeSpan delay,
+        int attemptNumber,
+        CancellationToken ct)
+    {
+        var headers = EmailRequestedEnvelope.ApplicationHeaders(original);
+        foreach (var (key, value) in TraceContext.Capture())
+        {
+            headers[key] = value; // the retry continues the current trace
+        }
+
+        headers[AttemptHeader] = attemptNumber;
 
         var properties = new BasicProperties
         {
-            MessageId = original.MessageId, // same id: the inbox must see the retry as the SAME message
+            MessageId = original.MessageId,
             Type = original.Type,
             ContentType = original.ContentType,
             DeliveryMode = DeliveryModes.Persistent,
             Timestamp = original.Timestamp,
-            Expiration = ((long)delay.TotalMilliseconds).ToString(System.Globalization.CultureInfo.InvariantCulture),
-            // Copy application headers only: broker-owned x-death history must not be replayed.
-            Headers = original.Headers?
-                .Where(h => !h.Key.StartsWith("x-", StringComparison.Ordinal))
-                .ToDictionary(h => h.Key, h => h.Value) ?? [],
+            Expiration = ((long)Math.Max(1, delay.TotalMilliseconds)).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Headers = headers,
         };
-        properties.Headers[AttemptHeader] = attemptNumber;
 
-        var queue = RabbitMqTopology.EmailRetryQueue(tier);
-        await retryChannel.BasicPublishAsync(
-            RabbitMqTopology.RetryExchange, queue, mandatory: true, properties, body, ct);
-
-        return delay;
-    }
-
-    private static bool TryParse(
-        IReadOnlyBasicProperties properties,
-        byte[] body,
-        out Guid messageId,
-        out EmailNotificationRequestedV1 message)
-    {
-        message = null!;
-        if (!Guid.TryParse(properties.MessageId, out messageId)
-            || (properties.Type is { } type && type != EmailNotificationRequestedV1.MessageType))
-        {
-            return false;
-        }
-
-        try
-        {
-            var parsed = MessageSerializer.Deserialize<EmailNotificationRequestedV1>(body);
-            if (parsed is null || parsed.NotificationId == Guid.Empty)
-            {
-                return false;
-            }
-
-            message = parsed;
-            return true;
-        }
-        catch (System.Text.Json.JsonException)
-        {
-            return false;
-        }
+        await retryChannel.BasicPublishAsync(RabbitMqTopology.RetryExchange, queue, mandatory: true, properties, body, ct);
     }
 
     public override void Dispose()

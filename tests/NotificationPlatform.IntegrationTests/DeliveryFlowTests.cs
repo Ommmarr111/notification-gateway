@@ -6,6 +6,7 @@ using static NotificationPlatform.IntegrationTests.Infrastructure.ScriptedEmailS
 namespace NotificationPlatform.IntegrationTests;
 
 /// <summary>HTTP → outbox → dispatcher → RabbitMQ → consumer → email sender → status, all real except SMTP.</summary>
+[Collection(DeadLetterQueueCollection.Name)]
 public sealed class DeliveryFlowTests(PlatformFixture platform)
 {
     private readonly string _tenant = $"tenant-{Guid.NewGuid():N}";
@@ -94,5 +95,16 @@ public sealed class DeliveryFlowTests(PlatformFixture platform)
             () => platform.InboxLog.DuplicatesSkipped.Contains(outbox.Id), "the duplicate was skipped by the inbox");
         platform.EmailSender.CallsFor(id).ShouldBe(1);
         (await platform.GetAsync(_tenant, id)).ShouldNotBeNull().Attempts.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Deferred_send_consumes_no_attempt_and_is_delivered_after_the_deferral()
+    {
+        var id = await platform.SubmitAsync(_tenant, $"jane@{DeferredOnceDomain}");
+
+        var delivered = await platform.WaitForStatusAsync(_tenant, id, "Delivered");
+
+        delivered.Attempts.ShouldHaveSingleItem().Outcome.ShouldBe("Succeeded");
+        platform.EmailSender.CallsFor(id).ShouldBe(2); // deferred once (not an attempt), then sent
     }
 }

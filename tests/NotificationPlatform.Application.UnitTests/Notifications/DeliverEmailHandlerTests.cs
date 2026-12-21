@@ -28,7 +28,7 @@ public sealed class DeliverEmailHandlerTests
 
     private async Task<Notification> GivenNotification()
     {
-        var submit = new SubmitNotificationHandler(_store, _store, _store, _time);
+        var submit = new SubmitNotificationHandler(_store, _store, _store, new FakeRateLimiter(), _time);
         var result = await submit.HandleAsync(Submit(), Ct);
         return _store.Notifications.Single(n => n.Id == result.NotificationId);
     }
@@ -174,5 +174,35 @@ public sealed class DeliverEmailHandlerTests
         var attempt = notification.Attempts.ShouldHaveSingleItem();
         attempt.StartedAt.ShouldBeGreaterThanOrEqualTo(Now);
         attempt.CompletedAt.ShouldBe(attempt.StartedAt + TimeSpan.FromMilliseconds(40));
+    }
+
+    [Fact]
+    public async Task Deferred_send_records_no_attempt_and_keeps_the_budget()
+    {
+        var notification = await GivenNotification();
+        _sender.Returns(EmailSendResult.Deferred(TimeSpan.FromSeconds(30), "circuit open"));
+
+        var result = await Deliver(notification);
+
+        result.ShouldBe(new DeliverEmailResult(DeliverEmailOutcome.Deferred, 0, "circuit open", TimeSpan.FromSeconds(30)));
+        notification.Status.ShouldBe(NotificationStatus.Pending);
+        notification.Attempts.ShouldBeEmpty();
+        InboxContainsMessage.ShouldBeFalse();
+        _store.SaveCount.ShouldBe(1); // only the original submit
+    }
+
+    [Fact]
+    public async Task Deferrals_never_exhaust_the_retry_budget()
+    {
+        var notification = await GivenNotification();
+        _sender.Returns(Enumerable.Repeat(EmailSendResult.Deferred(TimeSpan.FromSeconds(1), "open"), 10).ToArray());
+
+        for (var i = 0; i < 10; i++)
+        {
+            (await Deliver(notification)).Outcome.ShouldBe(DeliverEmailOutcome.Deferred);
+        }
+
+        (await Deliver(notification)).Outcome.ShouldBe(DeliverEmailOutcome.Delivered);
+        notification.AttemptCount.ShouldBe(1);
     }
 }

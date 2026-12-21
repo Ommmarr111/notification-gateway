@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -6,6 +7,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using NotificationPlatform.Infrastructure.Messaging;
+using NotificationPlatform.Infrastructure.Observability;
 using NotificationPlatform.Infrastructure.Persistence;
 using RabbitMQ.Client;
 
@@ -138,8 +140,22 @@ internal sealed class OutboxDispatcher(
     private async Task<string?> PublishAsync(
         IChannel channel, OutboxMessage message, CancellationToken deadline, CancellationToken stoppingToken)
     {
+        // Continue the trace of the request that wrote this row (parent = its traceparent).
+        var stored = string.IsNullOrEmpty(message.Headers)
+            ? null
+            : JsonSerializer.Deserialize<Dictionary<string, string>>(message.Headers);
+        using var activity = PlatformTelemetry.ActivitySource.StartActivity(
+            $"{message.Exchange} publish", ActivityKind.Producer, TraceContext.Extract(stored));
+        activity?.SetTag("messaging.system", "rabbitmq");
+        activity?.SetTag("messaging.operation.type", "send");
+        activity?.SetTag("messaging.destination.name", message.Exchange);
+        activity?.SetTag("messaging.rabbitmq.destination.routing_key", message.RoutingKey);
+        activity?.SetTag("messaging.message.id", message.Id);
+
         try
         {
+            // The consumer's parent becomes THIS publish span (or, when nobody is tracing, the stored context).
+            var headers = activity is not null ? TraceContext.Capture(activity) : stored ?? [];
             var properties = new BasicProperties
             {
                 MessageId = message.Id.ToString(),
@@ -147,7 +163,7 @@ internal sealed class OutboxDispatcher(
                 ContentType = "application/json",
                 DeliveryMode = DeliveryModes.Persistent,
                 Timestamp = new AmqpTimestamp(message.OccurredAt.ToUnixTimeSeconds()),
-                Headers = ParseHeaders(message.Headers),
+                Headers = headers.Count == 0 ? null : headers.ToDictionary(h => h.Key, h => (object?)h.Value),
             };
 
             // mandatory: an unroutable message (missing binding) is a FAILURE, not a silent drop.
@@ -159,31 +175,24 @@ internal sealed class OutboxDispatcher(
                 Encoding.UTF8.GetBytes(message.Payload),
                 deadline);
 
+            PlatformTelemetry.OutboxPublished.Add(1, new KeyValuePair<string, object?>("outcome", "published"));
+            PlatformTelemetry.OutboxLag.Record((timeProvider.GetUtcNow() - message.OccurredAt).TotalMilliseconds);
             return null;
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             throw; // shutting down: abandon the batch (transaction rolls back, rows stay pending)
         }
-        catch (OperationCanceledException)
-        {
-            return $"Publish not confirmed within {_options.PublishTimeout.TotalSeconds:0.#}s batch timeout.";
-        }
         catch (Exception ex)
         {
+            var error = ex is OperationCanceledException
+                ? $"Publish not confirmed within {_options.PublishTimeout.TotalSeconds:0.#}s batch timeout."
+                : $"{ex.GetType().Name}: {ex.Message}";
+
             logger.LogDebug(ex, "Publishing outbox message {MessageId} failed", message.Id);
-            return $"{ex.GetType().Name}: {ex.Message}";
+            activity?.SetStatus(ActivityStatusCode.Error, error);
+            PlatformTelemetry.OutboxPublished.Add(1, new KeyValuePair<string, object?>("outcome", "failed"));
+            return error;
         }
-    }
-
-    private static Dictionary<string, object?>? ParseHeaders(string? json)
-    {
-        if (string.IsNullOrEmpty(json))
-        {
-            return null;
-        }
-
-        var headers = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
-        return headers?.ToDictionary(h => h.Key, h => (object?)Encoding.UTF8.GetBytes(h.Value));
     }
 }

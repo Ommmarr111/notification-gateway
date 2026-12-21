@@ -13,12 +13,14 @@ namespace NotificationPlatform.Application.Notifications.Submit;
 ///  1. A lookup by (tenant, key) handles the common sequential retry.
 ///  2. The UNIQUE (tenant_id, idempotency_key) constraint handles the race where two
 ///     identical requests pass step 1 concurrently; the loser re-reads the winner's row.
+///  Rate limiting runs AFTER the replay check (replays are free) and BEFORE anything is written.
 /// </remarks>
 /// <exception cref="Domain.Common.DomainException">The input is invalid.</exception>
 public sealed class SubmitNotificationHandler(
     INotificationRepository notifications,
     IOutbox outbox,
     IUnitOfWork unitOfWork,
+    IRateLimiter rateLimiter,
     TimeProvider timeProvider)
 {
     public async Task<SubmitNotificationResult> HandleAsync(
@@ -37,6 +39,14 @@ public sealed class SubmitNotificationHandler(
         if (existing is not null)
         {
             return CompareWith(existing, fingerprint);
+        }
+
+        // Only NEW work is metered: replays above are free, so a client retrying after a timeout
+        // never burns quota or gets a 429 for a request that was already accepted.
+        var decision = await rateLimiter.TryAcquireAsync(tenantId, Channel.Email, cancellationToken);
+        if (!decision.IsAllowed)
+        {
+            return SubmitNotificationResult.Limited(decision);
         }
 
         var notification = Notification.Create(

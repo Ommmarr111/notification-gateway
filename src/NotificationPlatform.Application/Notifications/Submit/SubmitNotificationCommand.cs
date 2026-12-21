@@ -1,3 +1,5 @@
+using NotificationPlatform.Application.Abstractions;
+
 namespace NotificationPlatform.Application.Notifications.Submit;
 
 /// <summary>Raw (unvalidated) input. Validation happens in the Domain value objects.</summary>
@@ -18,9 +20,15 @@ public enum SubmitNotificationStatus
 
     /// <summary>Same key, DIFFERENT request: client error (HTTP 422).</summary>
     IdempotencyKeyMismatch,
+
+    /// <summary>The tenant's rate limit or quota is exhausted (HTTP 429). Nothing was stored.</summary>
+    RateLimited,
 }
 
-public sealed record SubmitNotificationResult(SubmitNotificationStatus Status, Guid NotificationId)
+public sealed record SubmitNotificationResult(
+    SubmitNotificationStatus Status,
+    Guid NotificationId,
+    RateLimitDecision? RateLimit = null)
 {
     public static SubmitNotificationResult Accepted(Guid id) => new(SubmitNotificationStatus.Accepted, id);
 
@@ -28,4 +36,7 @@ public sealed record SubmitNotificationResult(SubmitNotificationStatus Status, G
 
     public static SubmitNotificationResult Mismatch(Guid existingId) =>
         new(SubmitNotificationStatus.IdempotencyKeyMismatch, existingId);
+
+    public static SubmitNotificationResult Limited(RateLimitDecision decision) =>
+        new(SubmitNotificationStatus.RateLimited, Guid.Empty, decision);
 }

@@ -71,6 +71,7 @@ internal sealed class NotificationConfiguration : IEntityTypeConfiguration<Notif
             .UsePropertyAccessMode(PropertyAccessMode.Field);
 
         builder.Ignore(n => n.IsTerminal);
+        builder.Ignore(n => n.CanReopen);
     }
 
     // Expression trees can't contain ReadOnlySpan conversions, hence the helper.

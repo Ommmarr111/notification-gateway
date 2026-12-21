@@ -9,4 +9,5 @@ public static class NotificationErrors
     public const string InvalidSubject = "notification.invalid_subject";
     public const string InvalidBody = "notification.invalid_body";
     public const string AlreadyTerminal = "notification.already_terminal";
+    public const string NotReopenable = "notification.not_reopenable";
 }

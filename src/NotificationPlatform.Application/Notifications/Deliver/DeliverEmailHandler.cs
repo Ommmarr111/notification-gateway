@@ -53,6 +53,15 @@ public sealed class DeliverEmailHandler(
                 notification.Content.Subject,
                 notification.Content.Body),
             cancellationToken);
+
+        if (result.Status == EmailSendStatus.Deferred)
+        {
+            // The provider was never contacted: recording an attempt would burn the retry budget
+            // during an outage and fail notifications that never had a real chance.
+            return new DeliverEmailResult(
+                DeliverEmailOutcome.Deferred, notification.AttemptCount, result.ErrorMessage, result.RetryAfter);
+        }
+
         var execution = AttemptExecution.Create(
             command.MessageId, emailSender.ProviderName, startedAt, timeProvider.GetUtcNow());
 

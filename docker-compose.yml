@@ -1,6 +1,46 @@
 name: notification-platform
 
+# One command:  docker compose up -d --build
+#   API ............ http://localhost:5080
+#   Aspire Dashboard http://localhost:18888   (traces, metrics, logs)
+#   Mailpit ........ http://localhost:8025    (every email the platform sends)
+#   RabbitMQ ....... http://localhost:15672   (notifications / notifications)
+#
+# Infra only (run API / Worker from your IDE instead):
+#   docker compose up -d postgres rabbitmq redis mailpit aspire-dashboard
+
+x-app-environment: &app-environment
+  ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=notifications;Username=notifications;Password=notifications;Gss Encryption Mode=Disable;Maximum Pool Size=40
+  ConnectionStrings__Redis: redis:6379
+  Messaging__RabbitMq__ConnectionString: amqp://notifications:notifications@rabbitmq:5672/notifications
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://aspire-dashboard:18889
+
 services:
+  api:
+    build: { context: ., target: api }
+    environment:
+      <<: *app-environment
+      Database__MigrateOnStartup: "true"
+      Admin__ApiKey: dev-admin-key
+    ports: ["5080:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    restart: unless-stopped
+
+  worker:
+    build: { context: ., target: worker }
+    environment:
+      <<: *app-environment
+      Smtp__Host: mailpit
+      Smtp__Port: "1025"
+    depends_on:
+      api: { condition: service_started }   # the API applies the migration
+      rabbitmq: { condition: service_healthy }
+      mailpit: { condition: service_healthy }
+    restart: unless-stopped
+
   postgres:
     image: postgres:18-alpine
     environment:
@@ -46,7 +86,7 @@ services:
       retries: 10
       start_period: 20s
 
-  redis:                       # Phase 2 (rate limiting); not used by Phase 1 code
+  redis:                       # per-tenant rate limits and quotas
     image: redis:8-alpine
     command: ["redis-server", "--appendonly", "yes"]
     ports: ["6379:6379"]
@@ -63,17 +103,31 @@ services:
     environment:
       MP_SMTP_AUTH_ACCEPT_ANY: 1
       MP_SMTP_AUTH_ALLOW_INSECURE: 1
-      MP_MAX_MESSAGES: 5000
+      MP_MAX_MESSAGES: 0          # unlimited: the load test counts every message
+      MP_DATABASE: /data/mailpit.db   # persistent: survives "docker compose stop mailpit" (SMTP chaos demo)
+    volumes:
+      - mailpit-data:/data
     ports:
       - "1025:1025"     # SMTP
-      - "8025:8025"     # Web UI + REST API (/api/v1/messages) for integration-test assertions
+      - "8025:8025"     # Web UI + REST API (/api/v1/messages) used by the load test
     healthcheck:
       test: ["CMD", "/mailpit", "readyz"]
       interval: 5s
       timeout: 3s
       retries: 10
 
+  aspire-dashboard:            # OTLP receiver + UI for traces, metrics and structured logs
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:13.6.5
+    environment:
+      ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
+      DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
+    ports:
+      - "18888:18888"   # UI
+      - "4317:18889"    # OTLP/gRPC (apps running on the host)
+      - "4318:18890"    # OTLP/HTTP
+
 volumes:
   postgres-data:
   rabbitmq-data:
   redis-data:
+  mailpit-data:

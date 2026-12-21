@@ -2,6 +2,8 @@ using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using NotificationPlatform.Application.Notifications.Get;
 using NotificationPlatform.Application.Notifications.Submit;
+using NotificationPlatform.Application.Abstractions;
+using NotificationPlatform.Infrastructure.Observability;
 
 namespace NotificationPlatform.Api.Endpoints;
 
@@ -13,6 +15,8 @@ internal static class NotificationEndpoints
 
     public const string MissingHeaderError = "request.missing_header";
     public const string IdempotencyKeyMismatchError = "notification.idempotency_key_mismatch";
+    public const string RateLimitedError = "rate_limit.exceeded";
+    public const string QuotaExceededError = "rate_limit.quota_exceeded";
 
     public static IEndpointRouteBuilder MapNotificationEndpoints(this IEndpointRouteBuilder app)
     {
@@ -25,6 +29,7 @@ internal static class NotificationEndpoints
     /// <summary>
     /// 202: accepted (or an idempotent replay of an earlier accept — same body, plus <c>Idempotent-Replayed: true</c>).
     /// 400: missing header / invalid input. 422: the key was already used for a different request.
+    /// 429: the tenant's rate limit or daily quota is exhausted (with <c>Retry-After</c>).
     /// </summary>
     private static async Task<Results<Accepted<SubmitNotificationResponse>, ProblemHttpResult>> SubmitAsync(
         [FromHeader(Name = TenantHeader)] string? tenantId,
@@ -42,8 +47,13 @@ internal static class NotificationEndpoints
         var result = await handler.HandleAsync(
             new SubmitNotificationCommand(tenantId, idempotencyKey, request.Recipient, request.Subject, request.Body), ct);
 
+        PlatformTelemetry.Submissions.Add(1, new KeyValuePair<string, object?>("outcome", OutcomeTag(result)));
+
         switch (result.Status)
         {
+            case SubmitNotificationStatus.RateLimited:
+                return RateLimited(result.RateLimit!, http);
+
             case SubmitNotificationStatus.IdempotencyKeyMismatch:
                 return TypedResults.Problem(
                     statusCode: StatusCodes.Status422UnprocessableEntity,
@@ -76,6 +86,31 @@ internal static class NotificationEndpoints
         var details = await handler.HandleAsync(new GetNotificationQuery(tenantId, id), ct);
         return details is null ? TypedResults.NotFound() : TypedResults.Ok(details);
     }
+
+    private static ProblemHttpResult RateLimited(RateLimitDecision decision, HttpContext http)
+    {
+        var seconds = (int)Math.Max(1, Math.Ceiling(decision.RetryAfter.TotalSeconds));
+        http.Response.Headers.RetryAfter = seconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        var (code, detail) = decision.Rejection == RateLimitRejection.Quota
+            ? (QuotaExceededError, "The tenant's daily quota for this channel is used up.")
+            : (RateLimitedError, "Too many requests for this tenant and channel.");
+
+        return TypedResults.Problem(
+            statusCode: StatusCodes.Status429TooManyRequests,
+            type: code,
+            title: "Too many requests.",
+            detail: $"{detail} Retry after {seconds}s.",
+            extensions: new Dictionary<string, object?> { ["code"] = code, ["retryAfterSeconds"] = seconds });
+    }
+
+    private static string OutcomeTag(SubmitNotificationResult result) => result.Status switch
+    {
+        SubmitNotificationStatus.Accepted => "accepted",
+        SubmitNotificationStatus.Replayed => "replayed",
+        SubmitNotificationStatus.IdempotencyKeyMismatch => "mismatch",
+        _ => result.RateLimit?.Rejection == RateLimitRejection.Quota ? "quota_exceeded" : "rate_limited",
+    };
 
     private static ProblemHttpResult? MissingHeader(string? tenantId, string? idempotencyKey)
     {

@@ -1,6 +1,7 @@
 using NotificationPlatform.Application.Abstractions;
 using NotificationPlatform.Application.Contracts;
 using NotificationPlatform.Infrastructure.Messaging;
+using NotificationPlatform.Infrastructure.Observability;
 using NotificationPlatform.Infrastructure.Persistence;
 
 namespace NotificationPlatform.Infrastructure.Outbox;
@@ -15,6 +16,10 @@ internal sealed class EfOutbox(NotificationDbContext db, TimeProvider timeProvid
 
         var route = OutboxRoutes.For<TMessage>();
         var now = timeProvider.GetUtcNow();
+
+        // W3C traceparent of the current request: the dispatcher continues THIS trace when it publishes.
+        var traceHeaders = TraceContext.Capture();
+
         var outboxMessage = new OutboxMessage
         {
             Id = Guid.CreateVersion7(now),
@@ -22,6 +27,7 @@ internal sealed class EfOutbox(NotificationDbContext db, TimeProvider timeProvid
             Exchange = route.Exchange,
             RoutingKey = route.RoutingKey,
             Payload = MessageSerializer.Serialize(message),
+            Headers = traceHeaders.Count > 0 ? MessageSerializer.Serialize(traceHeaders) : null,
             OccurredAt = now,
             AvailableAt = now,
         };

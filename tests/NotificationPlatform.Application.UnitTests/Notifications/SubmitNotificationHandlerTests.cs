@@ -12,11 +12,12 @@ namespace NotificationPlatform.Application.UnitTests.Notifications;
 public sealed class SubmitNotificationHandlerTests
 {
     private readonly InMemoryStore _store = new();
+    private readonly FakeRateLimiter _limiter = new();
     private readonly SubmitNotificationHandler _handler;
 
     public SubmitNotificationHandlerTests()
     {
-        _handler = new SubmitNotificationHandler(_store, _store, _store, new FakeTimeProvider(Now));
+        _handler = new SubmitNotificationHandler(_store, _store, _store, _limiter, new FakeTimeProvider(Now));
     }
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
@@ -131,5 +132,44 @@ public sealed class SubmitNotificationHandlerTests
 
         ex.Code.ShouldBe(expectedCode);
         _store.SaveCount.ShouldBe(0);
+    }
+
+    // ── Rate limiting ──────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task New_request_is_metered_per_tenant_and_channel()
+    {
+        await _handler.HandleAsync(Submit(tenant: "acme"), Ct);
+
+        var call = _limiter.Calls.ShouldHaveSingleItem();
+        call.Tenant.Value.ShouldBe("acme");
+        call.Channel.ShouldBe(Channel.Email);
+    }
+
+    [Fact]
+    public async Task Rate_limited_request_stores_and_enqueues_nothing()
+    {
+        _limiter.Decision = RateLimitDecision.RateLimited(TimeSpan.FromSeconds(2));
+
+        var result = await _handler.HandleAsync(Submit(), Ct);
+
+        result.Status.ShouldBe(SubmitNotificationStatus.RateLimited);
+        result.RateLimit.ShouldBe(RateLimitDecision.RateLimited(TimeSpan.FromSeconds(2)));
+        _store.SaveCount.ShouldBe(0);
+        _store.PublishedMessages.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Replays_are_not_metered_so_they_succeed_even_when_the_tenant_is_limited()
+    {
+        var first = await _handler.HandleAsync(Submit(), Ct);
+        _limiter.Decision = RateLimitDecision.QuotaExceeded(TimeSpan.FromHours(3));
+
+        var replay = await _handler.HandleAsync(Submit(), Ct);
+        var mismatch = await _handler.HandleAsync(Submit(body: "other"), Ct);
+
+        replay.ShouldBe(SubmitNotificationResult.Replayed(first.NotificationId));
+        mismatch.Status.ShouldBe(SubmitNotificationStatus.IdempotencyKeyMismatch);
+        _limiter.Calls.Count.ShouldBe(1);
     }
 }

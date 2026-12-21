@@ -1,20 +1,13 @@
 using NotificationPlatform.Infrastructure;
+using NotificationPlatform.Infrastructure.Observability;
 
 var builder = Host.CreateApplicationBuilder(args);
 
-builder.Services.AddInfrastructure();
-builder.Services.AddSmtpEmailSender();
+builder.AddPlatformTelemetry("notification-worker");
 
-// Each role can be switched off, so dispatcher and consumer can scale as separate deployments.
-if (builder.Configuration.GetValue("Workers:OutboxDispatcher:Enabled", defaultValue: true))
-{
-    builder.Services.AddOutboxDispatcher();
-}
-
-if (builder.Configuration.GetValue("Workers:EmailConsumer:Enabled", defaultValue: true))
-{
-    builder.Services.AddEmailNotificationConsumer();
-}
+builder.Services
+    .AddInfrastructure()
+    .AddNotificationWorker(builder.Configuration); // dispatcher / consumer, each behind a Workers:* flag
 
 var host = builder.Build();
 await host.RunAsync();

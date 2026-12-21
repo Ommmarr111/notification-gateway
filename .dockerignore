@@ -1,0 +1,11 @@
+**/bin/
+**/obj/
+**/TestResults/
+.git/
+.vs/
+.idea/
+tests/
+tools/
+docs/
+# Pins a local SDK band (10.0.3xx); the container SDK image may be newer.
+global.json

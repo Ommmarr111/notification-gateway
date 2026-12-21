@@ -23,15 +23,22 @@ public enum EmailSendStatus
     Sent,
     TransientFailure,
     PermanentFailure,
+
+    /// <summary>
+    /// NOTHING was attempted (e.g. the circuit breaker is open because the provider is down).
+    /// Not a delivery attempt: it must not consume the retry budget. Try again after <see cref="EmailSendResult.RetryAfter"/>.
+    /// </summary>
+    Deferred,
 }
 
 public sealed record EmailSendResult
 {
-    private EmailSendResult(EmailSendStatus status, string? errorCode, string? errorMessage)
+    private EmailSendResult(EmailSendStatus status, string? errorCode, string? errorMessage, TimeSpan retryAfter = default)
     {
         Status = status;
         ErrorCode = errorCode;
         ErrorMessage = errorMessage;
+        RetryAfter = retryAfter;
     }
 
     public EmailSendStatus Status { get; }
@@ -40,6 +47,9 @@ public sealed record EmailSendResult
 
     public string? ErrorMessage { get; }
 
+    /// <summary>Only for <see cref="EmailSendStatus.Deferred"/>.</summary>
+    public TimeSpan RetryAfter { get; }
+
     public static EmailSendResult Sent() => new(EmailSendStatus.Sent, null, null);
 
     public static EmailSendResult Transient(string code, string? message) =>
@@ -47,4 +57,7 @@ public sealed record EmailSendResult
 
     public static EmailSendResult Permanent(string code, string? message) =>
         new(EmailSendStatus.PermanentFailure, code, message);
+
+    public static EmailSendResult Deferred(TimeSpan retryAfter, string reason) =>
+        new(EmailSendStatus.Deferred, "Deferred", reason, retryAfter);
 }
