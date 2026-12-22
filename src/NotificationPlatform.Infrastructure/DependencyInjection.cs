@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using NotificationPlatform.Application.Abstractions;
 using NotificationPlatform.Application.Notifications.Deliver;
@@ -14,6 +15,7 @@ using NotificationPlatform.Infrastructure.Messaging;
 using NotificationPlatform.Infrastructure.Outbox;
 using NotificationPlatform.Infrastructure.Persistence;
 using NotificationPlatform.Infrastructure.RateLimiting;
+using Npgsql;
 using Polly;
 using StackExchange.Redis;
 
@@ -31,6 +33,9 @@ public static class DependencyInjection
 {
     public const string PostgresConnectionStringName = "Postgres";
     public const string RedisConnectionStringName = "Redis";
+
+    private static readonly TimeSpan DatabaseStartupTimeout = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan DatabaseRetryDelay = TimeSpan.FromSeconds(2);
 
     /// <summary>Persistence (DbContext, repository, outbox, inbox, unit of work). Needed by every host.</summary>
     public static IServiceCollection AddInfrastructure(this IServiceCollection services)
@@ -151,10 +156,31 @@ public static class DependencyInjection
     }
 
     /// <summary>Applies pending EF Core migrations (dev / demo; production runs them as a deploy step).</summary>
+    /// <remarks>
+    /// Waits up to a minute for Postgres to become reachable: compose's <c>depends_on</c> only orders
+    /// <c>docker compose up</c>, not the restarts Docker does itself (e.g. after a reboot).
+    /// Non-transient errors, and an outage longer than that, still fail startup.
+    /// </remarks>
     public static async Task MigrateNotificationDatabaseAsync(this IServiceProvider services, CancellationToken ct = default)
     {
-        await using var scope = services.CreateAsyncScope();
-        await scope.ServiceProvider.GetRequiredService<NotificationDbContext>().Database.MigrateAsync(ct);
+        var timeProvider = services.GetRequiredService<TimeProvider>();
+        var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(DependencyInjection));
+        var started = timeProvider.GetTimestamp();
+
+        while (true)
+        {
+            try
+            {
+                await using var scope = services.CreateAsyncScope();
+                await scope.ServiceProvider.GetRequiredService<NotificationDbContext>().Database.MigrateAsync(ct);
+                return;
+            }
+            catch (NpgsqlException ex) when (ex.IsTransient && timeProvider.GetElapsedTime(started) < DatabaseStartupTimeout)
+            {
+                logger.LogWarning("Database not reachable yet ({Error}); retrying in {Delay}", ex.Message, DatabaseRetryDelay);
+                await Task.Delay(DatabaseRetryDelay, timeProvider, ct);
+            }
+        }
     }
 
     private static void AddRabbitMq(this IServiceCollection services)
