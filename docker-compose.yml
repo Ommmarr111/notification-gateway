@@ -43,6 +43,7 @@ services:
 
   postgres:
     image: postgres:18-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: notifications
       POSTGRES_USER: notifications
@@ -67,6 +68,7 @@ services:
 
   rabbitmq:
     image: rabbitmq:4.1-management-alpine
+    restart: unless-stopped
     # RabbitMQ stores data under its node name (rabbit@<hostname>).
     # Without a fixed hostname, every container recreate "loses" all queues.
     hostname: np-rabbitmq
@@ -88,6 +90,7 @@ services:
 
   redis:                       # per-tenant rate limits and quotas
     image: redis:8-alpine
+    restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports: ["6379:6379"]
     volumes:
@@ -100,6 +103,7 @@ services:
 
   mailpit:
     image: axllent/mailpit:v1.27
+    restart: unless-stopped
     environment:
       MP_SMTP_AUTH_ACCEPT_ANY: 1
       MP_SMTP_AUTH_ALLOW_INSECURE: 1
@@ -118,6 +122,7 @@ services:
 
   aspire-dashboard:            # OTLP receiver + UI for traces, metrics and structured logs
     image: mcr.microsoft.com/dotnet/aspire-dashboard:13.6.5
+    restart: unless-stopped
     environment:
       ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
       DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
