@@ -13,7 +13,7 @@ public sealed class SmtpResilienceOptions
     /// </summary>
     public TimeSpan AttemptTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Open the circuit when at least this fraction of sends in the window failed transiently...</summary>
+    /// <summary>Open the circuit when at least this fraction of sends in the window hit a provider failure...</summary>
     [Range(0.01, 1.0)]
     public double FailureRatio { get; set; } = 0.5;
 

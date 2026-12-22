@@ -18,6 +18,9 @@ namespace NotificationPlatform.Infrastructure.Email;
 /// </summary>
 internal sealed class SmtpEmailSender(IOptions<SmtpOptions> options, ILogger<SmtpEmailSender> logger) : IEmailSender
 {
+    /// <summary>Upper bound for the courtesy QUIT after a successful send.</summary>
+    private static readonly TimeSpan DisconnectTimeout = TimeSpan.FromSeconds(2);
+
     public string ProviderName => "Smtp";
 
     /// <summary>
@@ -69,13 +72,15 @@ internal sealed class SmtpEmailSender(IOptions<SmtpOptions> options, ILogger<Smt
             return result;
         }
 
-        // The server accepted the message (250). A failing QUIT must NOT turn that into a failure,
-        // or we would retry and send the email twice.
+        // The server accepted the message (250). Nothing after this point may turn that into a failure,
+        // or we would retry and send the email twice. So QUIT gets its own short timeout instead of the
+        // caller's token (attempt timeout / shutdown), and every error is swallowed.
         try
         {
-            await client.DisconnectAsync(quit: true, cancellationToken);
+            using var quitTimeout = new CancellationTokenSource(DisconnectTimeout);
+            await client.DisconnectAsync(quit: true, quitTimeout.Token);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             logger.LogDebug(ex, "SMTP disconnect failed after a successful send");
         }
@@ -89,18 +94,28 @@ internal static class SmtpErrorClassifier
     /// <summary>
     /// 5xx replies are permanent (the server will keep refusing); 4xx and every network /
     /// protocol / auth problem are transient (they can heal, or be fixed by an operator).
+    /// Independently of that, failures of the provider itself are flagged for the circuit breaker.
     /// </summary>
     public static EmailSendResult Classify(Exception exception) => exception switch
     {
         SmtpCommandException { StatusCode: var status } command when (int)status >= 500 =>
-            EmailSendResult.Permanent(((int)status).ToString(System.Globalization.CultureInfo.InvariantCulture), command.Message),
+            EmailSendResult.Permanent(((int)status).ToString(System.Globalization.CultureInfo.InvariantCulture), command.Message, IsProviderFailure(command)),
         SmtpCommandException { StatusCode: var status } command =>
-            EmailSendResult.Transient(((int)status).ToString(System.Globalization.CultureInfo.InvariantCulture), command.Message),
-        AuthenticationException => EmailSendResult.Transient("AuthenticationFailed", exception.Message),
-        SslHandshakeException => EmailSendResult.Transient("TlsHandshakeFailed", exception.Message),
-        SmtpProtocolException or ProtocolException => EmailSendResult.Transient("ProtocolError", exception.Message),
-        TimeoutException or OperationCanceledException => EmailSendResult.Transient("Timeout", exception.Message),
-        SocketException or IOException => EmailSendResult.Transient("ConnectionFailed", exception.Message),
+            EmailSendResult.Transient(((int)status).ToString(System.Globalization.CultureInfo.InvariantCulture), command.Message, IsProviderFailure(command)),
+        AuthenticationException => EmailSendResult.Transient("AuthenticationFailed", exception.Message, isProviderFailure: true),
+        SslHandshakeException => EmailSendResult.Transient("TlsHandshakeFailed", exception.Message, isProviderFailure: true),
+        SmtpProtocolException or ProtocolException => EmailSendResult.Transient("ProtocolError", exception.Message, isProviderFailure: true),
+        TimeoutException or OperationCanceledException => EmailSendResult.Transient("Timeout", exception.Message, isProviderFailure: true),
+        SocketException or IOException => EmailSendResult.Transient("ConnectionFailed", exception.Message, isProviderFailure: true),
         _ => EmailSendResult.Transient("Unexpected", $"{exception.GetType().Name}: {exception.Message}"),
     };
+
+    /// <summary>
+    /// 421 ("service not available") is always the provider. Otherwise it depends on what was refused:
+    /// a recipient or message rejection concerns one email, while a refusal of our sender address, or
+    /// an error outside RCPT/DATA (e.g. 530 authentication required), would hit every email.
+    /// </summary>
+    private static bool IsProviderFailure(SmtpCommandException exception) =>
+        exception.StatusCode == SmtpStatusCode.ServiceNotAvailable
+        || exception.ErrorCode is not (SmtpErrorCode.RecipientNotAccepted or SmtpErrorCode.MessageNotAccepted);
 }

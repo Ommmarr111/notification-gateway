@@ -23,6 +23,9 @@ internal sealed class RedisRateLimiter(
     TimeProvider timeProvider,
     ILogger<RedisRateLimiter> logger) : IRateLimiter
 {
+    /// <summary>Retry-After for a blocked tenant: only a configuration change can unblock it.</summary>
+    internal static readonly TimeSpan BlockedRetryAfter = TimeSpan.FromHours(1);
+
     // Returns { allowed (1/0), retryAfterMs, rejection (0 none, 1 rate, 2 quota), quotaUsed }.
     private const string Script = """
         local t = redis.call('TIME')
@@ -75,7 +78,9 @@ internal sealed class RedisRateLimiter(
         var limit = current.Resolve(tenantId.Value, channel);
         if (limit.TokensPerSecond <= 0 || limit.BurstSize < 1)
         {
-            return RateLimitDecision.Allowed; // misconfigured / "no rate limit" → only the quota could apply
+            // Zero means zero: no tokens ever, so the tenant is blocked. Decided without Redis, so it also
+            // holds while the limiter is failing open.
+            return RateLimitDecision.RateLimited(BlockedRetryAfter);
         }
 
         // Hash tag {tenant:channel} keeps both keys in one cluster slot (required for multi-key scripts).

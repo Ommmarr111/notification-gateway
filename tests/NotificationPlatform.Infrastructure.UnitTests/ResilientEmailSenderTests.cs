@@ -39,9 +39,9 @@ public sealed class ResilientEmailSenderTests
     }
 
     [Fact]
-    public async Task Repeated_transient_failures_open_the_circuit_and_further_sends_are_deferred_without_calling_the_provider()
+    public async Task Repeated_provider_failures_open_the_circuit_and_further_sends_are_deferred_without_calling_the_provider()
     {
-        _inner.Next = () => EmailSendResult.Transient("421", "down");
+        _inner.Next = () => EmailSendResult.Transient("421", "down", isProviderFailure: true);
         var sender = CreateSender();
 
         for (var i = 0; i < _options.MinimumThroughput; i++)
@@ -60,7 +60,7 @@ public sealed class ResilientEmailSenderTests
     [Fact]
     public async Task After_the_break_a_successful_probe_closes_the_circuit()
     {
-        _inner.Next = () => EmailSendResult.Transient("421", "down");
+        _inner.Next = () => EmailSendResult.Transient("421", "down", isProviderFailure: true);
         var sender = CreateSender();
         for (var i = 0; i < _options.MinimumThroughput; i++)
         {
@@ -75,14 +75,31 @@ public sealed class ResilientEmailSenderTests
     }
 
     [Fact]
-    public async Task Permanent_failures_do_not_trip_the_circuit()
+    public async Task Provider_level_5xx_also_opens_the_circuit()
     {
-        _inner.Next = () => EmailSendResult.Permanent("550", "no such user");
+        _inner.Next = () => EmailSendResult.Permanent("530", "authentication required", isProviderFailure: true);
+        var sender = CreateSender();
+        for (var i = 0; i < _options.MinimumThroughput; i++)
+        {
+            await sender.SendAsync(Message, Ct);
+        }
+
+        (await sender.SendAsync(Message, Ct)).Status.ShouldBe(EmailSendStatus.Deferred);
+    }
+
+    [Theory]
+    [InlineData("450", EmailSendStatus.TransientFailure)] // greylisting
+    [InlineData("550", EmailSendStatus.PermanentFailure)] // unknown user
+    public async Task Rejected_recipients_do_not_trip_the_circuit(string code, EmailSendStatus status)
+    {
+        _inner.Next = () => status == EmailSendStatus.TransientFailure
+            ? EmailSendResult.Transient(code, "rejected")
+            : EmailSendResult.Permanent(code, "rejected");
         var sender = CreateSender();
 
         for (var i = 0; i < _options.MinimumThroughput * 3; i++)
         {
-            (await sender.SendAsync(Message, Ct)).Status.ShouldBe(EmailSendStatus.PermanentFailure);
+            (await sender.SendAsync(Message, Ct)).Status.ShouldBe(status);
         }
 
         _inner.Calls.ShouldBe(_options.MinimumThroughput * 3);
@@ -100,6 +117,7 @@ public sealed class ResilientEmailSenderTests
 
         result.Status.ShouldBe(EmailSendStatus.TransientFailure);
         result.ErrorCode.ShouldBe("Timeout");
+        result.IsProviderFailure.ShouldBeTrue();
     }
 
     [Fact]

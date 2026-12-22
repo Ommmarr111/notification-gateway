@@ -163,6 +163,85 @@ public sealed class DeliverEmailHandlerTests
         InboxContainsMessage.ShouldBeFalse();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Failed_message_redelivered_after_a_crash_is_dead_lettered_not_acked(bool permanent)
+    {
+        // The failure was committed, then the worker died before the broker saw the NACK.
+        var notification = await GivenNotification();
+        _sender.Returns(permanent
+            ? [EmailSendResult.Permanent("550", "no such user")]
+            : [.. Enumerable.Repeat(EmailSendResult.Transient("451", "later"), MaxAttempts)]);
+        DeliverEmailResult failed;
+        do
+        {
+            failed = await Deliver(notification);
+        }
+        while (failed.Outcome == DeliverEmailOutcome.RetryScheduled);
+        var sends = _sender.Sent.Count;
+
+        var redelivery = await Deliver(notification);
+
+        failed.Outcome.ShouldBe(DeliverEmailOutcome.Failed);
+        redelivery.ShouldBe(failed); // Failed → dead-letter; Duplicate would ACK and lose it
+        _sender.Sent.Count.ShouldBe(sends);
+        notification.AttemptCount.ShouldBe(sends);
+    }
+
+    [Fact]
+    public async Task Failed_message_stays_a_duplicate_once_a_replay_has_reopened_the_notification()
+    {
+        var notification = await GivenNotification();
+        _sender.Returns([.. Enumerable.Repeat(EmailSendResult.Transient("451", "later"), MaxAttempts)]);
+        for (var i = 0; i < MaxAttempts; i++)
+        {
+            await Deliver(notification);
+        }
+
+        notification.Reopen(_time.GetUtcNow()); // the replay message owns the next attempt
+
+        (await Deliver(notification)).Outcome.ShouldBe(DeliverEmailOutcome.Duplicate);
+        _sender.Sent.Count.ShouldBe(MaxAttempts);
+    }
+
+    [Fact]
+    public async Task Different_message_for_a_failed_notification_is_a_duplicate()
+    {
+        var notification = await GivenNotification();
+        _sender.Returns(EmailSendResult.Permanent("550", "no such user"));
+        await Deliver(notification);
+
+        var other = await _handler.HandleAsync(new DeliverEmailCommand(Guid.CreateVersion7(), notification.Id), Ct);
+
+        other.Outcome.ShouldBe(DeliverEmailOutcome.Duplicate);
+    }
+
+    [Fact]
+    public async Task Losing_a_concurrent_write_to_a_failure_still_dead_letters_the_message()
+    {
+        // The winner's channel may be gone, so its NACK can't be relied on. The fake shares one instance,
+        // so the "winner" is the failure this very attempt recorded.
+        var notification = await GivenNotification();
+        _sender.Returns(EmailSendResult.Permanent("550", "no such user"));
+        _store.FailNextSaveWith = new ConcurrencyConflictException(new InvalidOperationException());
+
+        (await Deliver(notification)).Outcome.ShouldBe(DeliverEmailOutcome.Failed);
+    }
+
+    [Fact]
+    public async Task Shutdown_during_a_send_still_records_the_outcome()
+    {
+        var notification = await GivenNotification();
+        using var shutdown = new CancellationTokenSource();
+        _sender.OnSend = shutdown.Cancel;
+
+        var result = await _handler.HandleAsync(new DeliverEmailCommand(_messageId, notification.Id), shutdown.Token);
+
+        result.Outcome.ShouldBe(DeliverEmailOutcome.Delivered);
+        InboxContainsMessage.ShouldBeTrue(); // otherwise the redelivery would send it again
+    }
+
     [Fact]
     public async Task Attempt_timing_comes_from_the_time_provider()
     {

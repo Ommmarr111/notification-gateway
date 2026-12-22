@@ -58,10 +58,10 @@ public sealed class RateLimitOptions
 
 public sealed class ChannelLimit
 {
-    /// <summary>Sustained rate (token refill per second). Fractions allowed (0.5 = one every 2s).</summary>
+    /// <summary>Sustained rate (token refill per second). Fractions allowed (0.5 = one every 2s). 0 or unset blocks the tenant.</summary>
     public double TokensPerSecond { get; set; }
 
-    /// <summary>Bucket capacity: how many requests may arrive at once after a quiet period.</summary>
+    /// <summary>Bucket capacity: how many requests may arrive at once after a quiet period. 0 or unset blocks the tenant.</summary>
     public int BurstSize { get; set; }
 
     /// <summary>Accepted notifications per UTC day. 0 = unlimited.</summary>

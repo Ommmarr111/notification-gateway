@@ -15,7 +15,10 @@ public enum DeliverEmailOutcome
     /// <summary>Transient failure, retry budget left. → schedule a delayed retry, then ACK.</summary>
     RetryScheduled,
 
-    /// <summary>Permanent failure or retry budget exhausted. → dead-letter.</summary>
+    /// <summary>
+    /// Permanent failure or retry budget exhausted. → dead-letter. Also returned when the message that
+    /// caused the failure is redelivered, because it then never reached the dead-letter queue.
+    /// </summary>
     Failed,
 
     /// <summary>
@@ -24,7 +27,7 @@ public enum DeliverEmailOutcome
     /// </summary>
     Deferred,
 
-    /// <summary>Already processed (inbox hit, terminal notification, or lost a concurrent race). → ACK.</summary>
+    /// <summary>Already processed (inbox hit, notification settled by another message, or lost a concurrent race). → ACK.</summary>
     Duplicate,
 
     /// <summary>The notification does not exist. Poison message. → dead-letter.</summary>

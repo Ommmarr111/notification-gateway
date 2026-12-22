@@ -62,14 +62,24 @@ public static class DependencyInjection
 
         services.AddOptions<RateLimitOptions>().BindConfiguration(RateLimitOptions.SectionName);
         services.TryAddSingleton<IConnectionMultiplexer>(sp =>
-        {
-            var configuration = ConfigurationOptions.Parse(RequiredConnectionString(sp, RedisConnectionStringName));
-            configuration.AbortOnConnectFail = false; // start (and fail open) even if Redis is down
-            return ConnectionMultiplexer.Connect(configuration);
-        });
+            ConnectionMultiplexer.Connect(BuildRedisOptions(RequiredConnectionString(sp, RedisConnectionStringName))));
         services.TryAddSingleton<IRateLimiter, RedisRateLimiter>();
 
         return services;
+    }
+
+    /// <summary>
+    /// The rate limiter fails open, so a Redis outage must be noticed FAST: with the client's defaults
+    /// every request would queue for 5s first. Timeouts can still be overridden in the connection string.
+    /// </summary>
+    internal static ConfigurationOptions BuildRedisOptions(string connectionString)
+    {
+        // Later entries win, so these are only defaults for what the connection string doesn't set.
+        var options = ConfigurationOptions.Parse(
+            $"connectTimeout=500,connectRetry=1,syncTimeout=500,asyncTimeout=500,{connectionString}");
+        options.AbortOnConnectFail = false; // start (and fail open) even if Redis is down
+        options.BacklogPolicy = BacklogPolicy.FailFast; // disconnected → fail now, don't queue until the timeout
+        return options;
     }
 
     /// <summary>API role: queue monitoring and dead-letter replay.</summary>

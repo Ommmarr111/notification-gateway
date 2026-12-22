@@ -15,8 +15,9 @@ namespace NotificationPlatform.Infrastructure.Email;
 ///  - NO in-process retry. Retries go through RabbitMQ, where every attempt is recorded and the
 ///    deterministic Message-ID applies. A hidden Polly retry could re-send an email that was in fact
 ///    accepted (e.g. the 250 reply was lost) without anyone knowing.
-///  - Only TRANSIENT results and timeouts count as breaker failures. A 5xx is about one recipient,
-///    not provider health, so a burst of bad addresses must not take email down for everyone.
+///  - Only PROVIDER failures (<see cref="EmailSendResult.IsProviderFailure"/>) and timeouts count as breaker
+///    failures. A rejected recipient or message (greylisting 4xx, unknown mailbox 5xx) says nothing about
+///    provider health, so one tenant's bad list must not pause email for everyone.
 ///  - When the circuit is open the provider is NOT called and the result is
 ///    <see cref="EmailSendStatus.Deferred"/>: no attempt is recorded, so an outage pauses
 ///    delivery instead of burning every notification's retry budget.
@@ -39,7 +40,7 @@ internal sealed class ResilientEmailSender(IEmailSender inner, ResiliencePipelin
                 BreakDuration = options.BreakDuration,
                 ShouldHandle = new PredicateBuilder<EmailSendResult>()
                     .Handle<TimeoutRejectedException>()
-                    .HandleResult(r => r.Status == EmailSendStatus.TransientFailure),
+                    .HandleResult(r => r.IsProviderFailure),
             })
             .AddTimeout(options.AttemptTimeout);
     }
@@ -64,7 +65,7 @@ internal sealed class ResilientEmailSender(IEmailSender inner, ResiliencePipelin
         catch (TimeoutRejectedException)
         {
             result = EmailSendResult.Transient(
-                "Timeout", $"Send did not complete within {options.AttemptTimeout.TotalSeconds:0.#}s.");
+                "Timeout", $"Send did not complete within {options.AttemptTimeout.TotalSeconds:0.#}s.", isProviderFailure: true);
         }
 
         PlatformTelemetry.SendDuration.Record(

@@ -3,8 +3,8 @@
 A production-style, multi-tenant **email notification service** in .NET 10: an idempotent HTTP API, a
 **transactional outbox**, **RabbitMQ** with delayed retries and a DLQ, a **Polly** circuit breaker in front
 of SMTP, **Redis** per-tenant rate limits, and **OpenTelemetry** tracing of every request from HTTP to SMTP
-— with a load/chaos runner that proves **exactly-once delivery: 0 lost, 0 duplicates**, even while
-RabbitMQ or the SMTP server is killed mid-load.
+— providing **at-least-once delivery with idempotent processing**. A load/chaos runner checks the result:
+**0 lost, 0 duplicates** in the measured runs below, even with RabbitMQ or the SMTP server stopped mid-load.
 
 ```
 1,200 req/min · RabbitMQ stopped for 20s mid-run · API never stopped accepting (202)
@@ -77,15 +77,19 @@ sequenceDiagram
 
 ## Guarantees and how they're achieved
 
+Delivery is **at-least-once with idempotent processing**, not exactly-once: SMTP can't take part in a database
+transaction. If the worker dies after the server accepts an email but before that is committed, the email is
+sent again, with the same `Message-ID` so the receiving side can drop it.
+
 | Guarantee | Mechanism |
 |---|---|
 | **No lost notifications** | Transactional outbox (state change and "to publish" are one commit) · publisher confirms · durable quorum queues · manual ACK *after* commit |
-| **No duplicate emails** | Idempotency-Key per tenant (+ request fingerprint → `422` on reuse) · consumer **inbox** (`processed_messages`) · terminal-state guard · `xmin` optimistic concurrency · deterministic SMTP `Message-ID` so receivers can drop the rare double send |
+| **Duplicates are prevented where possible, and detectable otherwise** | Idempotency-Key per tenant (+ request fingerprint → `422` on reuse) · consumer **inbox** (`processed_messages`) · terminal-state guard · `xmin` optimistic concurrency · deterministic SMTP `Message-ID` so receivers can drop the rare double send |
 | **API stays up when the broker is down** | The API only talks to Postgres; RabbitMQ is not in its readiness check |
-| **A dead SMTP provider isn't hammered** | Polly circuit breaker; while open, messages are **deferred** (parked, *no attempt consumed*) instead of failing |
+| **A dead SMTP provider isn't hammered** | Polly circuit breaker, opened only by provider failures (connection, timeout, auth, `421`, provider-level `5xx`), not by rejected recipients such as greylisting; while open, messages are **deferred** (parked, *no attempt consumed*) instead of failing |
 | **Transient failures heal on their own** | Per-attempt retry queues with exponential backoff + jitter (TTL → dead-letter back to the work queue) |
-| **Poison messages can't loop forever** | Quorum `x-delivery-limit` → DLQ; operator-driven, idempotent **DLQ replay** |
-| **Fair use across tenants** | Redis token bucket + daily quota per tenant & channel, atomic in one Lua script → `429` + `Retry-After` |
+| **Poison messages can't loop forever** | Quorum `x-delivery-limit` → DLQ; a failed message redelivered after a crash is dead-lettered again, never dropped; operator-driven, idempotent **DLQ replay** |
+| **Fair use across tenants** | Redis token bucket + daily quota per tenant & channel, atomic in one Lua script → `429` + `Retry-After`; fails open immediately if Redis is down |
 
 ## Quick start
 
@@ -226,14 +230,21 @@ tools/NotificationPlatform.LoadTest    Load & chaos runner
 docs/schema.sql                        Schema contract the EF migration is reviewed against
 ```
 
+## Production Considerations
+
+- **Tenant identity:** `X-Tenant-Id` is trusted as sent, which keeps the demo simple. In production the tenant
+  would be derived from an authenticated API key or JWT, so a caller can't impersonate another tenant or
+  sidestep its rate limits.
+
 ## Key configuration
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `RateLimiting:Defaults:Email` | 100/s, burst 200, 1M/day | Per-tenant default; override under `RateLimiting:Tenants:<tenant>:Email` |
+| `RateLimiting:Defaults:Email` | 100/s, burst 200, 1M/day | Per-tenant default; override under `RateLimiting:Tenants:<tenant>:Email`. A rate or burst of `0` (or left out of an override) **blocks** the tenant; a quota of `0` means no quota |
 | `Delivery:MaxAttempts` | 5 | Attempt budget per notification (first try included) |
 | `Messaging:Retry:BaseDelay` / `MaxDelay` / `JitterFactor` | 5 s / 10 min / 0.2 | Exponential retry schedule |
-| `Smtp:Resilience:*` | 50% of ≥5 sends in 10 s → open 15 s | Circuit breaker; `AttemptTimeout` 30 s |
+| `ConnectionStrings:Redis` | 500 ms timeouts | Append e.g. `,connectTimeout=2000` to override |
+| `Smtp:Resilience:*` | provider failures: 50% of ≥5 sends in 10 s → open 15 s | Circuit breaker; `AttemptTimeout` 30 s |
 | `Outbox:BatchSize` / `PublishTimeout` | 30 / 3 s | Dispatcher batch and its single deadline |
 | `Workers:OutboxDispatcher:Enabled`, `Workers:EmailConsumer:Enabled` | true | Run roles in separate deployments |
 | `Admin:ApiKey` | empty (admin endpoints disabled) | Shared key for `/api/admin/*` |

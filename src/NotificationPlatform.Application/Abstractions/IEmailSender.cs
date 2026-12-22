@@ -33,12 +33,13 @@ public enum EmailSendStatus
 
 public sealed record EmailSendResult
 {
-    private EmailSendResult(EmailSendStatus status, string? errorCode, string? errorMessage, TimeSpan retryAfter = default)
+    private EmailSendResult(EmailSendStatus status, string? errorCode, string? errorMessage, TimeSpan retryAfter = default, bool isProviderFailure = false)
     {
         Status = status;
         ErrorCode = errorCode;
         ErrorMessage = errorMessage;
         RetryAfter = retryAfter;
+        IsProviderFailure = isProviderFailure;
     }
 
     public EmailSendStatus Status { get; }
@@ -50,13 +51,19 @@ public sealed record EmailSendResult
     /// <summary>Only for <see cref="EmailSendStatus.Deferred"/>.</summary>
     public TimeSpan RetryAfter { get; }
 
+    /// <summary>
+    /// The provider itself is unhealthy (unreachable, timing out, refusing us), as opposed to rejecting
+    /// this one message or recipient. Only these failures may open the circuit breaker.
+    /// </summary>
+    public bool IsProviderFailure { get; }
+
     public static EmailSendResult Sent() => new(EmailSendStatus.Sent, null, null);
 
-    public static EmailSendResult Transient(string code, string? message) =>
-        new(EmailSendStatus.TransientFailure, code, message);
+    public static EmailSendResult Transient(string code, string? message, bool isProviderFailure = false) =>
+        new(EmailSendStatus.TransientFailure, code, message, isProviderFailure: isProviderFailure);
 
-    public static EmailSendResult Permanent(string code, string? message) =>
-        new(EmailSendStatus.PermanentFailure, code, message);
+    public static EmailSendResult Permanent(string code, string? message, bool isProviderFailure = false) =>
+        new(EmailSendStatus.PermanentFailure, code, message, isProviderFailure: isProviderFailure);
 
     public static EmailSendResult Deferred(TimeSpan retryAfter, string reason) =>
         new(EmailSendStatus.Deferred, "Deferred", reason, retryAfter);

@@ -172,6 +172,11 @@ public sealed class Notification : AggregateRoot<Guid>
         Status == NotificationStatus.Failed
         && _attempts.MaxBy(a => a.AttemptNumber)?.Outcome == DeliveryOutcome.TransientFailure;
 
+    /// <summary>True when the notification is Failed and <paramref name="messageId"/> made the final attempt.</summary>
+    public bool WasFailedBy(Guid messageId) =>
+        Status == NotificationStatus.Failed
+        && _attempts.MaxBy(a => a.AttemptNumber)?.MessageId == messageId;
+
     /// <summary>
     /// Operator action (DLQ replay): Failed → Retrying, keeping the full attempt history.
     /// The retry budget is NOT reset, so each replay grants exactly one more attempt; if that

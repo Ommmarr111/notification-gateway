@@ -1,4 +1,5 @@
 using NotificationPlatform.Application.Abstractions;
+using NotificationPlatform.Domain.Notifications;
 using NotificationPlatform.Domain.Notifications.ValueObjects;
 
 namespace NotificationPlatform.Application.Notifications.Deliver;
@@ -27,12 +28,19 @@ public sealed class DeliverEmailHandler(
     {
         ArgumentNullException.ThrowIfNull(command);
 
-        if (await inbox.HasProcessedAsync(command.MessageId, ConsumerName, cancellationToken))
+        var alreadyProcessed = await inbox.HasProcessedAsync(command.MessageId, ConsumerName, cancellationToken);
+        var notification = await notifications.GetByIdAsync(command.NotificationId, cancellationToken);
+
+        if (notification is not null && notification.WasFailedBy(command.MessageId))
+        {
+            return StillNeedsDeadLettering(notification);
+        }
+
+        if (alreadyProcessed)
         {
             return new DeliverEmailResult(DeliverEmailOutcome.Duplicate);
         }
 
-        var notification = await notifications.GetByIdAsync(command.NotificationId, cancellationToken);
         if (notification is null)
         {
             return new DeliverEmailResult(
@@ -96,17 +104,32 @@ public sealed class DeliverEmailHandler(
 
         try
         {
-            await unitOfWork.SaveChangesAsync(cancellationToken);
+            // Not cancellable: the provider has already been contacted. Abandoning this write on
+            // shutdown would forget a sent email and send it again on redelivery.
+            await unitOfWork.SaveChangesAsync(CancellationToken.None);
         }
         catch (Exception ex) when (ex is ConcurrencyConflictException or UniqueConstraintViolationException)
         {
             // A concurrent redelivery of the same message recorded its attempt first.
-            // Their write won; ours is discarded and the message is settled.
-            return new DeliverEmailResult(DeliverEmailOutcome.Duplicate, notification.AttemptCount);
+            // Their write won and ours is discarded. If they recorded a failure, their dead-lettering
+            // may have been lost with their channel, so this delivery must not be ACKed either.
+            var winner = await notifications.GetByIdAsync(command.NotificationId, cancellationToken);
+            return winner is not null && winner.WasFailedBy(command.MessageId)
+                ? StillNeedsDeadLettering(winner)
+                : new DeliverEmailResult(DeliverEmailOutcome.Duplicate, notification.AttemptCount);
         }
 
         return new DeliverEmailResult(outcome, notification.AttemptCount, notification.LastError);
     }
+
+    /// <summary>
+    /// The failure was committed, but the broker still holds the message: we crashed (or lost the channel)
+    /// between the commit and the dead-lettering. Report Failed again, without sending, so it reaches the
+    /// DLQ. Calling it a duplicate would ACK it and make the notification impossible to replay.
+    /// The worst case is a second dead letter, which replay already de-duplicates.
+    /// </summary>
+    private static DeliverEmailResult StillNeedsDeadLettering(Notification notification) =>
+        new(DeliverEmailOutcome.Failed, notification.AttemptCount, notification.LastError);
 
     private static DeliveryError ToError(EmailSendResult result) =>
         DeliveryError.Create(result.ErrorCode ?? "Unknown", result.ErrorMessage);

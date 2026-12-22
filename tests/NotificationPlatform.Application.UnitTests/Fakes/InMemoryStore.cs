@@ -52,6 +52,8 @@ internal sealed class InMemoryStore : INotificationRepository, IOutbox, IInbox, 
 
     public Task SaveChangesAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (FailNextSaveWith is { } failure)
         {
             FailNextSaveWith = null;

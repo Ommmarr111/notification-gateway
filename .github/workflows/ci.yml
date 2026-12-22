@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest   # Docker is preinstalled: Testcontainers needs nothing extra
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Restore
+        run: dotnet restore NotificationPlatform.slnx
+
+      - name: Build (warnings are errors)
+        run: dotnet build NotificationPlatform.slnx --configuration Release --no-restore
+
+      - name: Test (unit + Testcontainers integration)
+        run: dotnet test --solution NotificationPlatform.slnx --configuration Release --no-build
